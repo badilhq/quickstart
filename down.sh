@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deletes the quickstart's k3d cluster. Keeps the gitops repo and the GitHub App.
+# Deletes the quickstart's k3d cluster. Keeps the gitops repo, the GitHub App and the gitops repo token.
 set -euo pipefail
 
 CLUSTER="badil-quickstart"
@@ -21,6 +21,7 @@ else
 fi
 
 echo
-echo "The gitops repo and the GitHub App are kept. To delete them:"
+echo "The gitops repo, the GitHub App and the gitops repo token are kept. To delete them:"
 echo "  gitops repo: gh repo delete ${repo}"
 echo "  GitHub App:  https://github.com/settings/apps"
+echo "  gitops repo token: GitHub Settings > Developer settings > Fine-grained tokens > Delete"
