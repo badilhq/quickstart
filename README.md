@@ -29,7 +29,7 @@ badil acts on GitHub through a GitHub App that you own.
 2. **GitHub App name:** any unique name, for example `badil-quickstart-<your-login>`. **Homepage URL:** any URL, for example `https://badil.dev`.
 3. **Webhook:** untick **Active**. No webhook URL is needed.
 4. **Repository permissions:**
-   - Contents: Read and write
+   - Contents: Read-only
    - Pull requests: Read and write
    - Metadata: Read-only
 
@@ -44,11 +44,21 @@ badil acts on GitHub through a GitHub App that you own.
 2. Choose **Only select repositories** and select the gitops repo only.
 3. After the install, the browser URL ends with `/settings/installations/<ID>`. Note that number: it is the installation ID.
 
+### Create the gitops repo token
+
+The App only reads the gitops repo: badil pushes to it with a token of its own, and its commits are made as the token's owner.
+
+1. Open https://github.com/settings/personal-access-tokens/new.
+2. **Token name:** any name, for example `badil-quickstart`. Pick an **Expiration**.
+3. **Resource owner:** your account. **Repository access:** **Only select repositories**, then the gitops repo only.
+4. **Permissions:** under repository permissions, set **Contents** to read and write.
+5. Click **Generate token** and copy the token.
+
 ## Walkthrough
 
 Run every block in the same shell, from a clone of this repo: later blocks use the variables the first one sets. Each block runs the commands `up.sh` runs, with the same flags and versions, and writes the same files under `.quickstart/`, so you can stop at any step and finish with `./up.sh`.
 
-Clone this repo, then set your values in place of the `<...>` placeholders. `BADIL_GITOPS_REPO` repeats the repo name for `up.sh`, which reads that variable. `BADIL_PRIVATE_KEY` is the full path to the `.pem` file. `CTX` is the cluster's kubectl context: every command passes it, so your current context never changes.
+Clone this repo, then set your values in place of the `<...>` placeholders. `BADIL_GITOPS_REPO` repeats the repo name for `up.sh`, which reads that variable. `BADIL_PRIVATE_KEY` is the full path to the `.pem` file. The `read -s` line asks for the gitops repo token without showing it or writing it to your shell history. `CTX` is the cluster's kubectl context: every command passes it, so your current context never changes.
 
 ```bash
 git clone https://github.com/badilhq/quickstart.git
@@ -59,6 +69,7 @@ export BADIL_GITOPS_REPO="$GITOPS_REPO"
 export BADIL_APP_ID="<app-id>"
 export BADIL_INSTALLATION_ID="<installation-id>"
 export BADIL_PRIVATE_KEY="<full-path-to-the-app-key.pem>"
+read -r -s -p "Gitops repo token: " BADIL_GITOPS_REPO_TOKEN; echo; export BADIL_GITOPS_REPO_TOKEN
 export CTX=k3d-badil-quickstart
 ```
 
@@ -155,19 +166,21 @@ gh api "repos/${GITOPS_REPO}/contents/argocd/applicationset-previews.yaml" -H 'A
 
 ### 4. Install badil
 
-badil reads three keys from the Secret `badil`:
+badil reads four keys from the Secret `badil`:
 
 - `github-private-key`: the App's key, to act on GitHub as the App.
 - `github-webhook-secret`: the chart requires it. The webhook is off in this quickstart, so a random value is enough.
 - `deploy-token`: the bearer token that protects badil's `POST /v1/deploy`, which step 6 calls.
+- `gitops-repo-token`: the token badil pushes to the gitops repo with.
 
-The first lines write the gitops repo's name and two random values (`openssl rand -hex 32`) to `.quickstart/`, a folder only you can read and that git ignores, without a trailing newline. Values already there are kept, so `up.sh` and these blocks share them. The Secret is created from the files, so no secret value appears on a command line.
+The first lines write the gitops repo's name, the gitops repo token and two random values (`openssl rand -hex 32`) to `.quickstart/`, a folder only you can read and that git ignores, without a trailing newline. Values already there are kept, so `up.sh` and these blocks share them. The Secret is created from the files, so no secret value appears on a command line.
 
 Then Helm installs badil's chart in the namespace `badil`, with the App's IDs, the gitops repo and an ingress on `badil.127.0.0.1.nip.io`. The ingress routes badil's `/webhooks/github`, which step 5 uses to check that badil answers, and, with `ingress.api=true`, its `/v1` API, which step 6 calls.
 
 ```bash
 mkdir -p .quickstart && chmod 700 .quickstart
 (umask 077 && printf '%s' "$GITOPS_REPO" >.quickstart/gitops-repo)
+(umask 077 && printf '%s' "$BADIL_GITOPS_REPO_TOKEN" >.quickstart/gitops-repo-token)
 [ -s .quickstart/deploy-token ] || (umask 077 && printf '%s' "$(openssl rand -hex 32)" >.quickstart/deploy-token)
 [ -s .quickstart/webhook-secret ] || (umask 077 && printf '%s' "$(openssl rand -hex 32)" >.quickstart/webhook-secret)
 
@@ -177,11 +190,12 @@ kubectl --context "$CTX" -n badil create secret generic badil \
   --from-file=github-private-key="$BADIL_PRIVATE_KEY" \
   --from-file=github-webhook-secret=.quickstart/webhook-secret \
   --from-file=deploy-token=.quickstart/deploy-token \
+  --from-file=gitops-repo-token=.quickstart/gitops-repo-token \
   --dry-run=client -o yaml \
   | kubectl --context "$CTX" apply -f -
 
 helm upgrade --install badil oci://ghcr.io/badilhq/charts/badil \
-  --version 0.30.1 \
+  --version 0.33.0 \
   --kube-context "$CTX" -n badil \
   --set-string config.githubAppId="$BADIL_APP_ID" \
   --set-string config.githubInstallationId="$BADIL_INSTALLATION_ID" \
@@ -205,15 +219,14 @@ curl -s --max-time 5 -o /dev/null -w '%{http_code}\n' -X POST http://badil.127.0
 
 ### 6. Deploy the first preview
 
-[`badilhq/demo-backend-1#53`](https://github.com/badilhq/demo-backend-1/pull/53) is a pull request kept open for this demo: it adds `"version": "pull request"` to backend-1's `/items`. The demo depends on it staying open: if it is closed, `up.sh` stops and says so. Read its head commit, its author and the CI run that built its image:
+[`badilhq/demo-backend-1#53`](https://github.com/badilhq/demo-backend-1/pull/53) is a pull request kept open for this demo: it adds `"version": "pull request"` to backend-1's `/items`. The demo depends on it staying open: if it is closed, `up.sh` stops and says so. Read its head commit and the CI run that built its image:
 
 ```bash
 HEAD_SHA="$(gh api repos/badilhq/demo-backend-1/pulls/53 --jq .head.sha)"
-PR_AUTHOR="$(gh api repos/badilhq/demo-backend-1/pulls/53 --jq .user.login)"
 RUN_URL="$(gh run list -R badilhq/demo-backend-1 --commit "$HEAD_SHA" --limit 1 --json url --jq '.[0].url')"
 ```
 
-Ask badil to preview backend-1 at that commit. badil reads `badil.yaml` from your gitops repo and commits the preview's file, `previews/quickstart-demo/values.yaml`, to it: one commit. The other services run their `main` branch.
+Ask badil to preview backend-1 at that commit. badil reads the pull request's branch, `quickstart-demo`, which names the preview, and its author from GitHub. It reads `badil.yaml` from your gitops repo and commits the preview's file, `previews/quickstart-demo/values.yaml`, to it: one commit. The other services run their `main` branch.
 
 The response holds the preview's name (`preview_slug`) and the gitops commit's URL. It also holds a warning about the pull request comment, which is expected: the App is not installed on `badilhq/demo-backend-1`, so badil cannot comment there.
 
@@ -221,11 +234,8 @@ The response holds the preview's name (`preview_slug`) and the gitops commit's U
 BODY="$(cat <<EOF
 {
   "service": "backend-1",
-  "head_ref": "quickstart-demo",
   "commit_sha": "${HEAD_SHA}",
-  "pr_url": "https://github.com/badilhq/demo-backend-1/pull/53",
   "pr_number": "53",
-  "pr_author": "${PR_AUTHOR}",
   "workflow_run_url": "${RUN_URL}"
 }
 EOF
@@ -275,7 +285,7 @@ kubectl --context "$CTX" -n argocd get secret argocd-initial-admin-secret -o jso
 
 ## Shortcut: `up.sh`
 
-`up.sh` runs steps 1 to 8 above, plus checks: the tools are installed, ports 80 and 443 are free, the gitops repo exists and is public, pull request #53 is open and its image is published. It asks for the App ID, the installation ID and the path to the `.pem` file, or reads them from `BADIL_APP_ID`, `BADIL_INSTALLATION_ID` and `BADIL_PRIVATE_KEY`. The gitops repo defaults to `<your-login>/badil-quickstart-gitops`; pass another as `BADIL_GITOPS_REPO=owner/name`. It keeps its secrets in `.quickstart/` and is safe to re-run: it reuses the cluster, the filled gitops repo and the secrets, and never overwrites a `badil.yaml` you wrote. Run it from a clone of this repo:
+`up.sh` runs steps 1 to 8 above, plus checks: the tools are installed, ports 80 and 443 are free, the gitops repo exists and is public, pull request #53 is open and its image is published. It asks for the App ID, the installation ID, the path to the `.pem` file and the gitops repo token, or reads them from `BADIL_APP_ID`, `BADIL_INSTALLATION_ID`, `BADIL_PRIVATE_KEY` and `BADIL_GITOPS_REPO_TOKEN`. The gitops repo defaults to `<your-login>/badil-quickstart-gitops`; pass another as `BADIL_GITOPS_REPO=owner/name`. It keeps its secrets in `.quickstart/` and is safe to re-run: it reuses the cluster, the filled gitops repo and the secrets, and never overwrites a `badil.yaml` you wrote. Run it from a clone of this repo:
 
 ```bash
 ./up.sh
@@ -291,9 +301,9 @@ repo="${GITOPS_REPO:-$(cat .quickstart/gitops-repo)}"
 gh repo delete "${repo:?no gitops repo: set GITOPS_REPO=owner/name}"
 ```
 
-To delete the App, open https://github.com/settings/apps, select it, click **Advanced**, then **Delete GitHub App**.
+To delete the App, open https://github.com/settings/apps, select it, click **Advanced**, then **Delete GitHub App**. To delete the gitops repo token, open **Settings** → **Developer settings** → **Fine-grained tokens** and click **Delete** next to it.
 
-Shortcut: `down.sh` deletes the cluster, then prints the command and the link to delete the gitops repo and the App.
+Shortcut: `down.sh` deletes the cluster, then prints how to delete the gitops repo, the App and the gitops repo token.
 
 ```bash
 ./down.sh

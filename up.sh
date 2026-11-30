@@ -5,7 +5,7 @@ set -euo pipefail
 # Pinned versions and fixed names.
 K3S_IMAGE="rancher/k3s:v1.37.1-k3s1"
 ARGOCD_CHART_VERSION="10.11.6"
-BADIL_CHART_VERSION="0.30.1"
+BADIL_CHART_VERSION="0.33.0"
 DEMO_PR_URL="https://github.com/badilhq/demo-backend-1/pull/53"
 BADIL_HOST="badil.127.0.0.1.nip.io"
 ARGOCD_HOST="argocd.127.0.0.1.nip.io"
@@ -68,6 +68,23 @@ read_app_inputs() {
   [[ -n "$BADIL_APP_ID" ]] || die "the GitHub App ID is empty"
   [[ -n "$BADIL_INSTALLATION_ID" ]] || die "the installation ID is empty"
   [[ -r "$BADIL_PRIVATE_KEY" ]] || die "cannot read the private key ${BADIL_PRIVATE_KEY}"
+}
+
+# Stores the gitops repo token in STATE_DIR: BADIL_GITOPS_REPO_TOKEN when set,
+# else the stored one, else asks for it.
+read_gitops_token() {
+  local token="${BADIL_GITOPS_REPO_TOKEN:-}"
+  if [[ -z "$token" && -s "${STATE_DIR}/gitops-repo-token" ]]; then
+    chmod 600 "${STATE_DIR}/gitops-repo-token"
+    return
+  fi
+  if [[ -z "$token" ]]; then
+    read -r -s -p "Gitops repo token (fine-grained, Contents read and write on ${GITOPS_REPO}): " token \
+      || die "BADIL_GITOPS_REPO_TOKEN is not set"
+    echo
+  fi
+  [[ -n "$token" ]] || die "the gitops repo token is empty"
+  write_state gitops-repo-token "$token"
 }
 
 # Prints a file of the gitops repo's default branch.
@@ -196,6 +213,7 @@ gh repo view "$GITOPS_REPO" >/dev/null 2>&1 \
 [[ "$(gh repo view "$GITOPS_REPO" --json visibility --jq .visibility)" == "PUBLIC" ]] \
   || die "${GITOPS_REPO} must be public: Argo CD reads it without credentials"
 read_app_inputs
+read_gitops_token
 step_done
 
 # 3. Gitops repo
@@ -254,6 +272,7 @@ secret_result="$(kubectl --context "$CTX" -n badil create secret generic badil \
   --from-file=github-private-key="$BADIL_PRIVATE_KEY" \
   --from-file=github-webhook-secret="${STATE_DIR}/webhook-secret" \
   --from-file=deploy-token="${STATE_DIR}/deploy-token" \
+  --from-file=gitops-repo-token="${STATE_DIR}/gitops-repo-token" \
   --dry-run=client -o yaml \
   | kubectl --context "$CTX" apply -f -)"
 echo "$secret_result"
@@ -294,11 +313,10 @@ pr_state="$(gh api "repos/${DEMO_REPO}/pulls/${DEMO_PR_NUMBER}" --jq .state)"
 head_sha="$(gh api "repos/${DEMO_REPO}/pulls/${DEMO_PR_NUMBER}" --jq .head.sha)"
 docker manifest inspect "${DEMO_IMAGE}:${head_sha}" >/dev/null 2>&1 \
   || die "the image ${DEMO_IMAGE}:${head_sha} is missing"
-pr_author="$(gh api "repos/${DEMO_REPO}/pulls/${DEMO_PR_NUMBER}" --jq .user.login)"
 run_url="$(gh run list -R "$DEMO_REPO" --commit "$head_sha" --limit 1 --json url --jq '.[0].url')"
 [[ -n "$run_url" ]] || die "no CI run found for ${DEMO_REPO}@${head_sha}"
-body="$(printf '{"service":"backend-1","head_ref":"quickstart-demo","commit_sha":"%s","pr_url":"%s","pr_number":"%s","pr_author":"%s","workflow_run_url":"%s"}' \
-  "$head_sha" "$DEMO_PR_URL" "$DEMO_PR_NUMBER" "$pr_author" "$run_url")"
+body="$(printf '{"service":"backend-1","commit_sha":"%s","pr_number":"%s","workflow_run_url":"%s"}' \
+  "$head_sha" "$DEMO_PR_NUMBER" "$run_url")"
 response_file="$(mktemp)"
 status="$(curl -sS --max-time 60 -o "$response_file" -w '%{http_code}' -X POST "http://${BADIL_HOST}/v1/deploy" \
   -H @<(printf 'Authorization: Bearer %s\n' "$(cat "${STATE_DIR}/deploy-token")") \
